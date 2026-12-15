@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MoonLite COI + WebGPU smoke</title>
+</head>
+<body>
+<pre id="result">running</pre>
+<script>
+(async () => {
+	const result = {
+		crossOriginIsolated: !!globalThis.crossOriginIsolated,
+		sharedArrayBuffer: typeof SharedArrayBuffer !== 'undefined',
+		webgpu: typeof navigator !== 'undefined' && !!navigator.gpu,
+		adapter: false
+	};
+	if (result.webgpu) {
+		try {
+			result.adapter = !!(await navigator.gpu.requestAdapter({ powerPreference: 'low-power' }));
+		} catch (error) {
+			result.error = String(error);
+		}
+	}
+	result.pass = result.crossOriginIsolated && result.sharedArrayBuffer && result.webgpu && result.adapter;
+	globalThis.__MOONLITE_SMOKE_RESULT__ = result;
+	document.getElementById('result').textContent = JSON.stringify(result, null, 2);
+})();
+</script>
+</body>
+</html>

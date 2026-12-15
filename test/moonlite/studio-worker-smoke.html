@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MoonLite Studio WASM worker smoke</title>
+<style>html,body{margin:0;background:#0f1216;color:#f8fafc;font:13px ui-monospace,monospace}#viewport{width:100vw;height:100vh;display:block}#log{position:fixed;left:12px;top:12px;padding:8px 12px;background:#161b22;border:1px solid #38bdf8}</style>
+</head>
+<body>
+<canvas id="viewport" width="640" height="360"></canvas>
+<div id="log">booting worker...</div>
+<script>
+const log = document.getElementById('log');
+const canvas = document.getElementById('viewport');
+const offscreen = canvas.transferControlToOffscreen();
+const worker = new Worker('/out/vs/workbench/contrib/moonlite/worker/moonliteViewport.worker.js', { type: 'classic' });
+const events = [];
+worker.onmessage = (event) => {
+	events.push(event.data);
+	log.textContent = JSON.stringify(event.data);
+	globalThis.__MOONLITE_WORKER_SMOKE__ = event.data;
+	globalThis.__MOONLITE_WORKER_EVENTS__ = events;
+};
+worker.postMessage({
+	type: 'init',
+	canvas: offscreen,
+	moduleUrl: '/out/vs/workbench/contrib/moonlite/worker/moonlite_studio.js',
+	width: 640,
+	height: 360
+}, [offscreen]);
+</script>
+</body>
+</html>
