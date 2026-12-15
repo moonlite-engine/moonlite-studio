@@ -65,6 +65,20 @@ type SceneSaveMessage = { type: 'scene.save'; requestId?: RequestId };
 type VfsPutMessage = { type: 'vfs.put'; path: string; bytes: ArrayBuffer | ArrayBufferView; requestId?: RequestId };
 type VfsReadMessage = { type: 'vfs.read'; path: string; requestId?: RequestId };
 type SnapshotMessage = { type: 'snapshot' | 'snapshot.get'; requestId?: RequestId };
+type AssetBindMessage = {
+	type: 'asset.bind';
+	guid: string;
+	path: string;
+	assetType?: number | string;
+	requestId?: RequestId;
+};
+type AssetUnbindMessage = { type: 'asset.unbind'; guid: string; requestId?: RequestId };
+type DebugRequestMessage = {
+	type: 'debug.request';
+	seq?: RequestId;
+	dapJson: string;
+	requestId?: RequestId;
+};
 
 type WorkerMessage =
 	| InitMessage
@@ -80,11 +94,18 @@ type WorkerMessage =
 	| SceneSaveMessage
 	| VfsPutMessage
 	| VfsReadMessage
-	| SnapshotMessage;
+	| SnapshotMessage
+	| AssetBindMessage
+	| AssetUnbindMessage
+	| DebugRequestMessage;
 
 const snapshotMagic = 0x42534C4D; // "MLSB" little-endian, must match studio_snapshot.hpp
 const minSnapshotBytes = 256;
 const defaultSnapshotBytes = 64 * 1024;
+const debugEventBytes = 64 * 1024;
+const debugResponseBytes = 128 * 1024;
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder();
 
 const scope = self as unknown as WorkerScope;
 let studio: StudioModule | undefined;
@@ -93,6 +114,7 @@ let studioFrames = 0;
 let snapshotSab: SharedArrayBuffer | undefined;
 let snapshotScratchPtr = 0;
 let snapshotScratchBytes = 0;
+let debugEventPtr = 0;
 
 function post(message: unknown, transfer?: Transferable[]): void {
 	if (transfer && transfer.length > 0) {
@@ -199,6 +221,32 @@ function publishSnapshotToSab(): void {
 	Atomics.store(sabWords, 6, seqLo);
 }
 
+function pollDebugEvents(): void {
+	if (!studio) {
+		return;
+	}
+	const active = studio;
+	if (debugEventPtr === 0) {
+		debugEventPtr = active._malloc(debugEventBytes);
+	}
+	if (debugEventPtr === 0) {
+		return;
+	}
+	for (let i = 0; i < 8; i++) {
+		const written = (active.ccall(
+			'ml_studio_wasm_debug_poll_event',
+			'number',
+			['number', 'number'],
+			[debugEventPtr, debugEventBytes]
+		) as number) >>> 0;
+		if (written === 0 || written >= 0xFFFFFFFE) {
+			break;
+		}
+		const dapJson = utf8Decoder.decode(active.HEAPU8.subarray(debugEventPtr, debugEventPtr + written));
+		post({ type: 'debug.event', dapJson });
+	}
+}
+
 function frame(): void {
 	if (!studio) {
 		return;
@@ -217,6 +265,7 @@ function frame(): void {
 		if (studioFrames % 2 === 0) {
 			publishSnapshotToSab();
 		}
+		pollDebugEvents();
 		if (studioFrames % 60 === 0) {
 			const snapshotSeq = snapshotSab ? new Uint32Array(snapshotSab, 24, 1)[0] : 0;
 			post({ type: 'stats', frames: studioFrames, snapshotSeq });
@@ -287,9 +336,13 @@ function dispose(): void {
 	if (studio && snapshotScratchPtr !== 0 && typeof studio._free === 'function') {
 		studio._free(snapshotScratchPtr);
 	}
+	if (studio && debugEventPtr !== 0 && typeof studio._free === 'function') {
+		studio._free(debugEventPtr);
+	}
 	snapshotScratchPtr = 0;
 	snapshotScratchBytes = 0;
 	snapshotSab = undefined;
+	debugEventPtr = 0;
 	studioFrames = 0;
 	studio?.ccall('ml_studio_wasm_shutdown', null, [], []);
 	studio = undefined;
@@ -340,7 +393,12 @@ function handleCommand(message: CommandMessage): void {
 		post({ type: 'command.result', requestId: message.requestId, ok: false, code: -3 });
 		return;
 	}
-	post({ type: 'command.result', requestId: message.requestId, ok: code === 0, code });
+	if (code === 0) {
+		post({ type: 'command.result', requestId: message.requestId, ok: true, code });
+		return;
+	}
+	const error = active.ccall('ml_studio_wasm_last_error', 'string', [], []) as string;
+	post({ type: 'command.result', requestId: message.requestId, ok: false, code, error });
 }
 
 function handleUndoRedo(message: UndoRedoMessage): void {
@@ -433,6 +491,102 @@ function handleSchema(message: SchemaMessage): void {
 		post({ type: 'schema', requestId: message.requestId, ok: true, schemaVersion, schema: JSON.parse(raw) });
 	} catch (error) {
 		post({ type: 'schema', requestId: message.requestId, ok: false, code: -2, error: String(error) });
+	}
+}
+
+function assetTypeCode(value: unknown): number {
+	if (typeof value === 'number' && Number.isFinite(value)) {
+		return value >>> 0;
+	}
+	const text = String(value ?? 'mesh').toLowerCase();
+	if (text === '1' || text === 'texture' || text.startsWith('texture.')) {
+		return 1;
+	}
+	if (text === '2' || text === 'animation' || text === 'anim') {
+		return 2;
+	}
+	if (text === '3' || text === 'audio') {
+		return 3;
+	}
+	if (text === '4' || text === 'material' || text.startsWith('material.')) {
+		return 4;
+	}
+	return 0;
+}
+
+function handleAssetBind(message: AssetBindMessage): void {
+	if (!studio) {
+		post({ type: 'asset.bound', requestId: message.requestId, ok: false, code: -1 });
+		return;
+	}
+	const code = studio.ccall(
+		'ml_studio_wasm_asset_bind',
+		'number',
+		['string', 'string', 'number'],
+		[message.guid, message.path, assetTypeCode(message.assetType)]
+	) as number;
+	post({ type: 'asset.bound', requestId: message.requestId, ok: code === 0, code });
+}
+
+function handleAssetUnbind(message: AssetUnbindMessage): void {
+	if (!studio) {
+		post({ type: 'asset.unbound', requestId: message.requestId, ok: false, code: -1 });
+		return;
+	}
+	const code = studio.ccall(
+		'ml_studio_wasm_asset_unbind',
+		'number',
+		['string'],
+		[message.guid]
+	) as number;
+	post({ type: 'asset.unbound', requestId: message.requestId, ok: code === 0, code });
+}
+
+function handleDebugRequest(message: DebugRequestMessage): void {
+	const active = studio;
+	if (!active) {
+		post({ type: 'debug.response', seq: message.seq, requestId: message.requestId, ok: false, code: -1, messages: [] });
+		return;
+	}
+	const requestBytes = utf8Encoder.encode(message.dapJson ?? '');
+	const inPtr = active._malloc(Math.max(1, requestBytes.byteLength));
+	const outPtr = active._malloc(debugResponseBytes);
+	if (inPtr === 0 || outPtr === 0) {
+		if (inPtr !== 0) {
+			active._free(inPtr);
+		}
+		if (outPtr !== 0) {
+			active._free(outPtr);
+		}
+		post({ type: 'debug.response', seq: message.seq, requestId: message.requestId, ok: false, code: -3, messages: [] });
+		return;
+	}
+	try {
+		if (requestBytes.byteLength > 0) {
+			active.HEAPU8.set(requestBytes, inPtr);
+		}
+		const code = active.ccall(
+			'ml_studio_wasm_debug_request',
+			'number',
+			['number', 'number', 'number', 'number'],
+			[inPtr, requestBytes.byteLength, outPtr, debugResponseBytes]
+		) as number;
+		if (code < 0) {
+			post({ type: 'debug.response', seq: message.seq, requestId: message.requestId, ok: false, code, messages: [] });
+			return;
+		}
+		const raw = utf8Decoder.decode(active.HEAPU8.subarray(outPtr, outPtr + code));
+		let messages: unknown[] = [];
+		try {
+			messages = JSON.parse(raw) as unknown[];
+		} catch {
+			messages = [];
+		}
+		post({ type: 'debug.response', seq: message.seq, requestId: message.requestId, ok: true, code, messages });
+		pollDebugEvents();
+	} finally {
+		active._free(inPtr);
+		active._free(outPtr);
 	}
 }
 
@@ -654,6 +808,15 @@ function dispatch(message: WorkerMessage): void {
 		case 'snapshot':
 		case 'snapshot.get':
 			handleSnapshot(message);
+			break;
+		case 'asset.bind':
+			handleAssetBind(message);
+			break;
+		case 'asset.unbind':
+			handleAssetUnbind(message);
+			break;
+		case 'debug.request':
+			handleDebugRequest(message);
 			break;
 		case 'dispose':
 			dispose();
