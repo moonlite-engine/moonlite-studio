@@ -72,7 +72,8 @@ try {
 	await workerPage.waitForFunction(() => {
 		const events = globalThis.__MOONLITE_WORKER_EVENTS__ ?? [];
 		return events.some(event => event.type === 'error') ||
-			events.some(event => event.type === 'stats' && event.frames >= 60);
+			events.some(event => event.type === 'stats' && event.frames >= 60) &&
+			events.some(event => event.type === 'inspector');
 	}, undefined, { timeout: 20000 });
 	const events = await workerPage.evaluate(() => globalThis.__MOONLITE_WORKER_EVENTS__ ?? []);
 	console.log('Worker events:', JSON.stringify(events));
@@ -80,8 +81,9 @@ try {
 	const ready = events.find(event => event.type === 'ready');
 	const error = events.find(event => event.type === 'error');
 	const stats = events.find(event => event.type === 'stats' && event.frames >= 60);
+	const inspector = events.find(event => event.type === 'inspector');
 	const passed = coi.pass === true && !!ready && ready.adapter !== 'Uninitialized' &&
-		!error && !!stats;
+		!error && !!stats && !!inspector && inspector.ok === true;
 	process.exitCode = passed ? 0 : 1;
 } finally {
 	await browser.close();

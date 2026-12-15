@@ -19,6 +19,9 @@ worker.onmessage = (event) => {
 	log.textContent = JSON.stringify(event.data);
 	globalThis.__MOONLITE_WORKER_SMOKE__ = event.data;
 	globalThis.__MOONLITE_WORKER_EVENTS__ = events;
+	if (event.data.type === 'ready') {
+		worker.postMessage({ type: 'inspector.get' });
+	}
 };
 worker.postMessage({
 	type: 'init',
