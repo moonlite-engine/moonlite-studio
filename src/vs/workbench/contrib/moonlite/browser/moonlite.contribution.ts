@@ -52,6 +52,24 @@ type StudioProfilerPass = {
 	gpuMs?: number;
 };
 
+type InspectorField = {
+	name: string;
+	label?: string;
+	type: string;
+	value: unknown;
+	readOnly?: boolean;
+	min?: number;
+	max?: number;
+	step?: number;
+};
+
+type InspectorComponent = { name: string; fields?: InspectorField[] };
+
+type InspectorData = {
+	entity?: { index: number; generation: number; name?: string } | null;
+	components?: InspectorComponent[];
+};
+
 type StudioProfilerFrame = {
 	dtMs?: number;
 	entities?: number;
@@ -81,15 +99,21 @@ type WorkerEvent =
 		entities?: { entities?: StudioEntity[] };
 		profiler?: StudioProfilerFrame;
 		error?: string;
-	};
+	}
+	| { type: 'inspector'; ok: boolean; inspector?: InspectorData; error?: string }
+	| { type: 'scene.saved'; ok: boolean; path?: string; error?: string }
+	| { type: 'vfs.read.request'; requestId: number | string; path: string }
+	| { type: 'vfs.write.request'; requestId: number | string; path: string; bytes: ArrayBuffer | ArrayBufferView };
 
 class MoonLiteViewportPane extends ViewPane {
 	private canvas!: HTMLCanvasElement;
 	private profilerCanvas!: HTMLCanvasElement;
 	private status!: HTMLElement;
 	private treeView!: HTMLElement;
+	private inspectorView!: HTMLElement;
 	private schemaView!: HTMLElement;
 	private worker: Worker | undefined;
+	private selectedKey: string | undefined;
 	private dragOrigin: { x: number; y: number } | undefined;
 	private frames = 0;
 	private adapter = 'starting';
@@ -173,6 +197,16 @@ class MoonLiteViewportPane extends ViewPane {
 		this.treeView.textContent = 'Scene tree pending';
 		root.appendChild(this.treeView);
 
+		this.inspectorView = doc.createElement('div');
+		this.inspectorView.style.maxHeight = '30%';
+		this.inspectorView.style.overflow = 'auto';
+		this.inspectorView.style.padding = '4px 8px';
+		this.inspectorView.style.font = '11px ui-monospace, monospace';
+		this.inspectorView.style.color = '#e2e8f0';
+		this.inspectorView.style.background = '#0b1220';
+		this.inspectorView.textContent = 'Inspector: no selection';
+		root.appendChild(this.inspectorView);
+
 		this.schemaView = doc.createElement('div');
 		this.schemaView.style.maxHeight = '24%';
 		this.schemaView.style.overflow = 'auto';
@@ -196,6 +230,8 @@ class MoonLiteViewportPane extends ViewPane {
 		this.addButton(toolbar, localize('moonlite.undo', 'Undo'), () => this.worker?.postMessage({ type: 'undo' }));
 		this.addButton(toolbar, localize('moonlite.redo', 'Redo'), () => this.worker?.postMessage({ type: 'redo' }));
 		this.addButton(toolbar, localize('moonlite.refresh', 'Refresh'), () => this.requestSnapshot());
+		this.addButton(toolbar, localize('moonlite.openScene', 'Open Scene'), () => void this.openOpfsScene());
+		this.addButton(toolbar, localize('moonlite.saveScene', 'Save Scene'), () => this.saveOpfsScene());
 
 		this.registerCanvasListeners();
 		this.startWorker();
@@ -333,6 +369,13 @@ class MoonLiteViewportPane extends ViewPane {
 			case 'play.result':
 				if (!message.ok) {
 					this.setStatus(`MoonLite Studio: command failed (${message.code ?? 'unknown'})`);
+				} else {
+					this.requestInspector();
+				}
+				break;
+			case 'inspector':
+				if (message.ok && message.inspector) {
+					this.renderInspector(message.inspector);
 				}
 				break;
 			case 'schema':
@@ -342,7 +385,14 @@ class MoonLiteViewportPane extends ViewPane {
 				break;
 			case 'snapshot':
 				if (message.ok) {
-					this.renderEntities(message.entities?.entities ?? []);
+					const entities = message.entities?.entities ?? [];
+					this.renderEntities(entities);
+					const selected = entities.find(entity => entity.selected);
+					const selectedKey = selected ? `${selected.index}:${selected.generation}` : '';
+					if (selectedKey !== this.selectedKey) {
+						this.selectedKey = selectedKey;
+						this.requestInspector();
+					}
 					if (message.profiler) {
 						this.renderProfiler(message.profiler);
 						const frameMs = typeof message.profiler.dtMs === 'number' ? message.profiler.dtMs.toFixed(2) : '0.00';
@@ -350,7 +400,134 @@ class MoonLiteViewportPane extends ViewPane {
 					}
 				}
 				break;
+			case 'scene.saved':
+				if (message.ok) {
+					this.setStatus(`MoonLite Studio: saved ${message.path ?? 'scene'}`);
+				} else {
+					this.setStatus(`MoonLite Studio: save failed: ${message.error ?? 'unknown error'}`);
+				}
+				break;
+			case 'vfs.read.request':
+				void this.handleVfsReadRequest(message);
+				break;
+			case 'vfs.write.request':
+				void this.handleVfsWriteRequest(message);
+				break;
 		}
+	}
+
+	private async getOpfsRoot(): Promise<FileSystemDirectoryHandle | undefined> {
+		const storage = navigator.storage as StorageManager & {
+			getDirectory?: () => Promise<FileSystemDirectoryHandle>;
+		};
+		if (typeof storage?.getDirectory !== 'function') {
+			return undefined;
+		}
+		try {
+			return await storage.getDirectory();
+		} catch {
+			return undefined;
+		}
+	}
+
+	private async readOpfsFile(path: string): Promise<Uint8Array | undefined> {
+		const root = await this.getOpfsRoot();
+		if (!root) {
+			return undefined;
+		}
+		try {
+			let dir = root;
+			const parts = path.split('/').filter(part => part.length > 0);
+			const file = parts.pop();
+			if (!file) {
+				return undefined;
+			}
+			for (const part of parts) {
+				dir = await dir.getDirectoryHandle(part, { create: false });
+			}
+			const handle = await dir.getFileHandle(file, { create: false });
+			const blob = await handle.getFile();
+			return new Uint8Array(await blob.arrayBuffer());
+		} catch {
+			return undefined;
+		}
+	}
+
+	private async writeOpfsFile(path: string, bytes: Uint8Array): Promise<void> {
+		const root = await this.getOpfsRoot();
+		if (!root) {
+			throw new Error('OPFS unavailable');
+		}
+		let dir = root;
+		const parts = path.split('/').filter(part => part.length > 0);
+		const file = parts.pop();
+		if (!file) {
+			throw new Error('invalid OPFS path');
+		}
+		for (const part of parts) {
+			dir = await dir.getDirectoryHandle(part, { create: true });
+		}
+		const handle = await dir.getFileHandle(file, { create: true });
+		const writable = await handle.createWritable();
+		const copy = new Uint8Array(bytes.byteLength);
+		copy.set(bytes);
+		try {
+			await writable.write(copy);
+		} finally {
+			await writable.close();
+		}
+	}
+
+	private async handleVfsReadRequest(message: Extract<WorkerEvent, { type: 'vfs.read.request' }>): Promise<void> {
+		const bytes = await this.readOpfsFile(message.path);
+		if (!bytes) {
+			this.worker?.postMessage({
+				type: 'vfs.read.response',
+				requestId: message.requestId,
+				ok: false,
+				error: `OPFS file not found: ${message.path}`
+			});
+			return;
+		}
+		const copy = new Uint8Array(bytes);
+		this.worker?.postMessage({
+			type: 'vfs.read.response',
+			requestId: message.requestId,
+			ok: true,
+			bytes: copy.buffer
+		}, [copy.buffer]);
+	}
+
+	private async handleVfsWriteRequest(message: Extract<WorkerEvent, { type: 'vfs.write.request' }>): Promise<void> {
+		try {
+			const bytes = message.bytes instanceof ArrayBuffer
+				? new Uint8Array(message.bytes)
+				: new Uint8Array(message.bytes.buffer, message.bytes.byteOffset, message.bytes.byteLength);
+			await this.writeOpfsFile(message.path, bytes);
+			this.worker?.postMessage({ type: 'vfs.write.response', requestId: message.requestId, ok: true });
+		} catch (error) {
+			this.worker?.postMessage({
+				type: 'vfs.write.response',
+				requestId: message.requestId,
+				ok: false,
+				error: String(error)
+			});
+		}
+	}
+
+	private async openOpfsScene(): Promise<void> {
+		const bytes = await this.readOpfsFile('scenes/main.scene');
+		if (!bytes) {
+			this.setStatus('MoonLite Studio: OPFS scenes/main.scene not found');
+			return;
+		}
+		const copy = new Uint8Array(bytes);
+		this.worker?.postMessage({ type: 'scene.open', bytes: copy.buffer }, [copy.buffer]);
+		this.setStatus('MoonLite Studio: opening scenes/main.scene from OPFS');
+	}
+
+	private saveOpfsScene(): void {
+		this.worker?.postMessage({ type: 'scene.save', savePath: 'scenes/main.scene' });
 	}
 
 	private renderProfiler(profiler: StudioProfilerFrame): void {
@@ -444,6 +621,171 @@ class MoonLiteViewportPane extends ViewPane {
 			}]);
 			this.treeView.appendChild(row);
 		}
+	}
+
+	private requestInspector(): void {
+		this.worker?.postMessage({ type: 'inspector.get' });
+	}
+
+	private renderInspector(data: InspectorData): void {
+		const doc = getWindow(this.inspectorView).document;
+		this.inspectorView.replaceChildren();
+		const entity = data.entity;
+		if (!entity) {
+			this.inspectorView.textContent = 'Inspector: no selection';
+			return;
+		}
+
+		const ref = { index: entity.index, generation: entity.generation };
+		const title = doc.createElement('div');
+		title.style.color = '#93c5fd';
+		title.textContent = `Inspector: ${entity.name ?? 'Entity'} #${entity.index}`;
+		this.inspectorView.appendChild(title);
+
+		this.addInspectorTextRow(doc, 'Name', entity.name ?? '', false, value => {
+			this.sendCommands([{ type: 'EntityRename', entity: ref, name: value }]);
+		});
+
+		for (const component of data.components ?? []) {
+			const group = doc.createElement('div');
+			group.style.marginTop = '4px';
+			group.style.color = '#fbbf24';
+			group.textContent = component.name;
+			this.inspectorView.appendChild(group);
+			for (const field of component.fields ?? []) {
+				this.addInspectorField(doc, ref, component.name, field);
+			}
+		}
+	}
+
+	private addInspectorTextRow(
+		doc: Document,
+		label: string,
+		value: string,
+		readOnly: boolean,
+		onChange: (value: string) => void
+	): void {
+		const row = doc.createElement('div');
+		row.style.display = 'flex';
+		row.style.alignItems = 'center';
+		row.style.gap = '6px';
+		const name = doc.createElement('span');
+		name.style.width = '92px';
+		name.style.color = '#94a3b8';
+		name.textContent = label;
+		const input = doc.createElement('input');
+		input.type = 'text';
+		input.value = value;
+		input.disabled = readOnly;
+		input.style.flex = '1 1 auto';
+		input.style.background = '#1f2937';
+		input.style.color = '#e2e8f0';
+		input.style.border = '1px solid #334155';
+		input.onchange = () => onChange(input.value);
+		row.appendChild(name);
+		row.appendChild(input);
+		this.inspectorView.appendChild(row);
+	}
+
+	private addInspectorField(
+		doc: Document,
+		entity: { index: number; generation: number },
+		component: string,
+		field: InspectorField
+	): void {
+		const commit = (value: unknown): void => {
+			this.sendCommands([{
+				type: 'ComponentSetField',
+				entity,
+				component,
+				field: field.name,
+				value
+			}]);
+		};
+		const readOnly = field.readOnly === true || field.type === 'AssetRef' || field.type === 'Unknown';
+		const label = field.label ?? field.name;
+		const raw = field.value;
+		const vectorTypes = ['Vec3', 'Color3', 'Quat', 'Color4'];
+
+		if (field.type === 'Bool') {
+			const row = doc.createElement('div');
+			row.style.display = 'flex';
+			row.style.alignItems = 'center';
+			row.style.gap = '6px';
+			const name = doc.createElement('span');
+			name.style.width = '92px';
+			name.style.color = '#94a3b8';
+			name.textContent = label;
+			const input = doc.createElement('input');
+			input.type = 'checkbox';
+			input.checked = raw === true;
+			input.disabled = readOnly;
+			input.onchange = () => commit(input.checked);
+			row.appendChild(name);
+			row.appendChild(input);
+			this.inspectorView.appendChild(row);
+			return;
+		}
+
+		if (vectorTypes.includes(field.type) && Array.isArray(raw)) {
+			const values = raw as unknown[];
+			this.addInspectorTextRow(doc, label, values.map(item => String(item)).join(', '), true, () => undefined);
+			for (let i = 0; i < values.length; ++i) {
+				this.addInspectorNumberRow(doc, `${label}[${i}]`, Number(values[i]), field, readOnly, value => {
+					const next = values.slice();
+					next[i] = value;
+					commit(next);
+				});
+			}
+			return;
+		}
+
+		if (typeof raw === 'number') {
+			this.addInspectorNumberRow(doc, label, raw, field, readOnly, commit);
+			return;
+		}
+		this.addInspectorTextRow(doc, label, String(raw ?? ''), readOnly, value => {
+			const numeric = field.type === 'Int32' || field.type === 'UInt32' ||
+				field.type === 'Enum' || field.type === 'EntityId';
+			commit(numeric ? Number(value) : value);
+		});
+	}
+
+	private addInspectorNumberRow(
+		doc: Document,
+		label: string,
+		value: number,
+		field: InspectorField,
+		readOnly: boolean,
+		onChange: (value: number) => void
+	): void {
+		const row = doc.createElement('div');
+		row.style.display = 'flex';
+		row.style.alignItems = 'center';
+		row.style.gap = '6px';
+		const name = doc.createElement('span');
+		name.style.width = '92px';
+		name.style.color = '#94a3b8';
+		name.textContent = label;
+		const input = doc.createElement('input');
+		input.type = 'number';
+		input.value = String(value);
+		input.disabled = readOnly;
+		input.style.width = '96px';
+		input.style.background = '#1f2937';
+		input.style.color = '#e2e8f0';
+		input.style.border = '1px solid #334155';
+		if (typeof field.min === 'number' && typeof field.max === 'number' && field.max > field.min) {
+			input.min = String(field.min);
+			input.max = String(field.max);
+		}
+		if (typeof field.step === 'number' && field.step > 0) {
+			input.step = String(field.step);
+		}
+		input.onchange = () => onChange(Number(input.value));
+		row.appendChild(name);
+		row.appendChild(input);
+		this.inspectorView.appendChild(row);
 	}
 
 	private renderSchema(schema: StudioSchema): void {

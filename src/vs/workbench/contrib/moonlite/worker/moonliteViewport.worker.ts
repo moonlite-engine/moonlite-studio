@@ -61,10 +61,24 @@ type PickRectMessage = {
 };
 type SchemaMessage = { type: 'schema' | 'schema.get'; requestId?: RequestId };
 type SceneOpenMessage = { type: 'scene.open'; bytes: ArrayBuffer | ArrayBufferView; requestId?: RequestId };
-type SceneSaveMessage = { type: 'scene.save'; requestId?: RequestId };
+type SceneSaveMessage = { type: 'scene.save'; requestId?: RequestId; savePath?: string };
 type VfsPutMessage = { type: 'vfs.put'; path: string; bytes: ArrayBuffer | ArrayBufferView; requestId?: RequestId };
 type VfsReadMessage = { type: 'vfs.read'; path: string; requestId?: RequestId };
+type VfsReadResponseMessage = {
+	type: 'vfs.read.response';
+	requestId: RequestId;
+	ok: boolean;
+	bytes?: ArrayBuffer | ArrayBufferView;
+	error?: string;
+};
+type VfsWriteResponseMessage = {
+	type: 'vfs.write.response';
+	requestId: RequestId;
+	ok: boolean;
+	error?: string;
+};
 type SnapshotMessage = { type: 'snapshot' | 'snapshot.get'; requestId?: RequestId };
+type InspectorMessage = { type: 'inspector.get'; requestId?: RequestId };
 type AssetBindMessage = {
 	type: 'asset.bind';
 	guid: string;
@@ -78,6 +92,11 @@ type DebugRequestMessage = {
 	seq?: RequestId;
 	dapJson: string;
 	requestId?: RequestId;
+};
+type RpcRequestMessage = {
+	type: 'rpc.request';
+	requestId?: RequestId;
+	json: string;
 };
 
 type WorkerMessage =
@@ -94,16 +113,21 @@ type WorkerMessage =
 	| SceneSaveMessage
 	| VfsPutMessage
 	| VfsReadMessage
+	| VfsReadResponseMessage
+	| VfsWriteResponseMessage
 	| SnapshotMessage
+	| InspectorMessage
 	| AssetBindMessage
 	| AssetUnbindMessage
-	| DebugRequestMessage;
+	| DebugRequestMessage
+	| RpcRequestMessage;
 
 const snapshotMagic = 0x42534C4D; // "MLSB" little-endian, must match studio_snapshot.hpp
 const minSnapshotBytes = 256;
 const defaultSnapshotBytes = 64 * 1024;
 const debugEventBytes = 64 * 1024;
 const debugResponseBytes = 128 * 1024;
+const rpcResponseBytes = 256 * 1024;
 const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder();
 
@@ -115,6 +139,10 @@ let snapshotSab: SharedArrayBuffer | undefined;
 let snapshotScratchPtr = 0;
 let snapshotScratchBytes = 0;
 let debugEventPtr = 0;
+let nextWorkerVfsReadSeq = 1;
+let nextWorkerVfsWriteSeq = 1;
+const pendingVfsReads = new Map<string, VfsReadMessage>();
+const pendingVfsWrites = new Map<string, { requestId?: RequestId; path: string }>();
 
 function post(message: unknown, transfer?: Transferable[]): void {
 	if (transfer && transfer.length > 0) {
@@ -343,6 +371,8 @@ function dispose(): void {
 	snapshotScratchBytes = 0;
 	snapshotSab = undefined;
 	debugEventPtr = 0;
+	pendingVfsReads.clear();
+	pendingVfsWrites.clear();
 	studioFrames = 0;
 	studio?.ccall('ml_studio_wasm_shutdown', null, [], []);
 	studio = undefined;
@@ -590,6 +620,50 @@ function handleDebugRequest(message: DebugRequestMessage): void {
 	}
 }
 
+function handleRpcRequest(message: RpcRequestMessage): void {
+	const active = studio;
+	if (!active) {
+		post({ type: 'rpc.response', requestId: message.requestId, ok: false, code: -1, response: '' });
+		return;
+	}
+	const requestBytes = utf8Encoder.encode(message.json ?? '');
+	const inPtr = active._malloc(Math.max(1, requestBytes.byteLength));
+	const outPtr = active._malloc(rpcResponseBytes);
+	if (inPtr === 0 || outPtr === 0) {
+		if (inPtr !== 0) {
+			active._free(inPtr);
+		}
+		if (outPtr !== 0) {
+			active._free(outPtr);
+		}
+		post({ type: 'rpc.response', requestId: message.requestId, ok: false, code: -3, response: '' });
+		return;
+	}
+	try {
+		if (requestBytes.byteLength > 0) {
+			active.HEAPU8.set(requestBytes, inPtr);
+		}
+		const code = active.ccall(
+			'ml_studio_wasm_rpc_request',
+			'number',
+			['number', 'number', 'number', 'number'],
+			[inPtr, requestBytes.byteLength, outPtr, rpcResponseBytes]
+		) as number;
+		if (code < 0) {
+			post({ type: 'rpc.response', requestId: message.requestId, ok: false, code, response: '' });
+			return;
+		}
+		const response = code > 0
+			? utf8Decoder.decode(active.HEAPU8.subarray(outPtr, outPtr + code))
+			: '';
+		post({ type: 'rpc.response', requestId: message.requestId, ok: true, code, response });
+		publishSnapshotToSab();
+	} finally {
+		active._free(inPtr);
+		active._free(outPtr);
+	}
+}
+
 function handleSnapshot(message: SnapshotMessage): void {
 	const active = studio;
 	if (!active) {
@@ -617,6 +691,25 @@ function handleSnapshot(message: SnapshotMessage): void {
 		selection: parse(2),
 		profiler: parse(3)
 	});
+}
+
+function handleInspector(message: InspectorMessage): void {
+	const active = studio;
+	if (!active) {
+		post({ type: 'inspector', requestId: message.requestId, ok: false, code: -1 });
+		return;
+	}
+	const raw = active.ccall('ml_studio_wasm_inspector_json', 'string', [], []) as string;
+	try {
+		post({
+			type: 'inspector',
+			requestId: message.requestId,
+			ok: true,
+			inspector: JSON.parse(raw)
+		});
+	} catch (error) {
+		post({ type: 'inspector', requestId: message.requestId, ok: false, code: -2, error: String(error) });
+	}
 }
 
 function handleSceneOpen(message: SceneOpenMessage): void {
@@ -680,13 +773,67 @@ function handleSceneSave(message: SceneSaveMessage): void {
 			if (actual > 0) {
 				copy.set(active.HEAPU8.subarray(outPtr, outPtr + actual));
 			}
-			post({ type: 'scene.saved', requestId: message.requestId, ok: true, bytes: copy.buffer }, [copy.buffer]);
+			if (message.savePath) {
+				const internalId = `vfsw-${nextWorkerVfsWriteSeq++}`;
+				pendingVfsWrites.set(internalId, { requestId: message.requestId, path: message.savePath });
+				post({ type: 'vfs.write.request', requestId: internalId, path: message.savePath, bytes: copy.buffer }, [copy.buffer]);
+			} else {
+				post({ type: 'scene.saved', requestId: message.requestId, ok: true, bytes: copy.buffer }, [copy.buffer]);
+			}
 		} finally {
 			active._free(outPtr);
 		}
 	} finally {
 		active._free(outLenPtr);
 	}
+}
+
+function handleVfsReadResponse(message: VfsReadResponseMessage): void {
+	const key = String(message.requestId);
+	const pending = pendingVfsReads.get(key);
+	if (!pending) {
+		return;
+	}
+	pendingVfsReads.delete(key);
+	if (!message.ok || message.bytes === undefined) {
+		post({
+			type: 'vfs.read.result',
+			requestId: pending.requestId,
+			ok: false,
+			code: -2,
+			error: message.error ?? 'vfs read failed'
+		});
+		return;
+	}
+	const bytes = toBytes(message.bytes);
+	if (studio) {
+		void withHeapBytes(studio, bytes, (ptr, len) =>
+			studio!.ccall(
+				'ml_studio_wasm_vfs_put',
+				'number',
+				['string', 'number', 'number'],
+				[pending.path, ptr, len]
+			) as number
+		);
+	}
+	const copy = new Uint8Array(bytes);
+	post({ type: 'vfs.read.result', requestId: pending.requestId, ok: true, bytes: copy.buffer }, [copy.buffer]);
+}
+
+function handleVfsWriteResponse(message: VfsWriteResponseMessage): void {
+	const key = String(message.requestId);
+	const pending = pendingVfsWrites.get(key);
+	if (!pending) {
+		return;
+	}
+	pendingVfsWrites.delete(key);
+	post({
+		type: 'scene.saved',
+		requestId: pending.requestId,
+		ok: message.ok,
+		path: pending.path,
+		error: message.ok ? undefined : (message.error ?? 'vfs write failed')
+	});
 }
 
 function handleVfsPut(message: VfsPutMessage): void {
@@ -731,6 +878,13 @@ function handleVfsRead(message: VfsReadMessage): void {
 		) as number;
 		const size = active.HEAPU32[outLenPtr >> 2];
 		if (code !== -2 && code !== 0) {
+			if (code === -1) {
+				// Missing overlay/host file: ask the Renderer/OPFS bridge and resume on response.
+				const internalId = `vfsr-${nextWorkerVfsReadSeq++}`;
+				pendingVfsReads.set(internalId, message);
+				post({ type: 'vfs.read.request', requestId: internalId, path: message.path });
+				return;
+			}
 			post({ type: 'vfs.read.result', requestId: message.requestId, ok: false, code });
 			return;
 		}
@@ -805,9 +959,18 @@ function dispatch(message: WorkerMessage): void {
 		case 'vfs.read':
 			handleVfsRead(message);
 			break;
+		case 'vfs.read.response':
+			handleVfsReadResponse(message);
+			break;
+		case 'vfs.write.response':
+			handleVfsWriteResponse(message);
+			break;
 		case 'snapshot':
 		case 'snapshot.get':
 			handleSnapshot(message);
+			break;
+		case 'inspector.get':
+			handleInspector(message);
 			break;
 		case 'asset.bind':
 			handleAssetBind(message);
@@ -817,6 +980,9 @@ function dispatch(message: WorkerMessage): void {
 			break;
 		case 'debug.request':
 			handleDebugRequest(message);
+			break;
+		case 'rpc.request':
+			handleRpcRequest(message);
 			break;
 		case 'dispose':
 			dispose();
