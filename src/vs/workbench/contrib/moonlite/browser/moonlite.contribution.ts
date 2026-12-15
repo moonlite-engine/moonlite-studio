@@ -46,6 +46,21 @@ type StudioEntity = {
 	components?: string[];
 };
 
+type StudioProfilerPass = {
+	name?: string;
+	cpuMs?: number;
+	gpuMs?: number;
+};
+
+type StudioProfilerFrame = {
+	dtMs?: number;
+	entities?: number;
+	executedPasses?: number;
+	passes?: StudioProfilerPass[];
+	archetypes?: { name?: string; count?: number }[];
+	scopes?: { name?: string; ms?: number }[];
+};
+
 type WorkerEvent =
 	| {
 		type: 'ready';
@@ -64,12 +79,13 @@ type WorkerEvent =
 		type: 'snapshot';
 		ok: boolean;
 		entities?: { entities?: StudioEntity[] };
-		profiler?: { entities?: number };
+		profiler?: StudioProfilerFrame;
 		error?: string;
 	};
 
 class MoonLiteViewportPane extends ViewPane {
 	private canvas!: HTMLCanvasElement;
+	private profilerCanvas!: HTMLCanvasElement;
 	private status!: HTMLElement;
 	private treeView!: HTMLElement;
 	private schemaView!: HTMLElement;
@@ -77,6 +93,7 @@ class MoonLiteViewportPane extends ViewPane {
 	private dragOrigin: { x: number; y: number } | undefined;
 	private frames = 0;
 	private adapter = 'starting';
+	private profilerHistory: number[] = [];
 
 	constructor(
 		options: IViewPaneOptions,
@@ -138,6 +155,14 @@ class MoonLiteViewportPane extends ViewPane {
 		this.canvas.style.touchAction = 'none';
 		root.appendChild(this.canvas);
 
+		this.profilerCanvas = doc.createElement('canvas');
+		this.profilerCanvas.style.display = 'block';
+		this.profilerCanvas.style.width = '100%';
+		this.profilerCanvas.style.height = '64px';
+		this.profilerCanvas.style.background = '#0f172a';
+		this.profilerCanvas.style.borderTop = '1px solid #1f2937';
+		root.appendChild(this.profilerCanvas);
+
 		this.treeView = doc.createElement('div');
 		this.treeView.style.maxHeight = '24%';
 		this.treeView.style.overflow = 'auto';
@@ -184,7 +209,7 @@ class MoonLiteViewportPane extends ViewPane {
 		}
 		const dpr = getWindow(this.canvas).devicePixelRatio || 1;
 		const canvasWidth = Math.max(1, Math.floor(width * dpr));
-		const canvasHeight = Math.max(1, Math.floor(Math.max(1, height - 140) * dpr));
+		const canvasHeight = Math.max(1, Math.floor(Math.max(1, height - 204) * dpr));
 		if (this.canvas.width !== canvasWidth || this.canvas.height !== canvasHeight) {
 			this.canvas.width = canvasWidth;
 			this.canvas.height = canvasHeight;
@@ -318,12 +343,85 @@ class MoonLiteViewportPane extends ViewPane {
 			case 'snapshot':
 				if (message.ok) {
 					this.renderEntities(message.entities?.entities ?? []);
-					if (message.profiler?.entities !== undefined) {
-						this.setStatus(`MoonLite Studio · ${this.adapter} · ${message.profiler.entities} entities`);
+					if (message.profiler) {
+						this.renderProfiler(message.profiler);
+						const frameMs = typeof message.profiler.dtMs === 'number' ? message.profiler.dtMs.toFixed(2) : '0.00';
+						this.setStatus(`MoonLite Studio · ${this.adapter} · ${message.profiler.entities ?? 0} entities · ${frameMs} ms`);
 					}
 				}
 				break;
 		}
+	}
+
+	private renderProfiler(profiler: StudioProfilerFrame): void {
+		if (!this.profilerCanvas) {
+			return;
+		}
+		if (typeof profiler.dtMs === 'number' && Number.isFinite(profiler.dtMs)) {
+			this.profilerHistory.push(profiler.dtMs);
+			if (this.profilerHistory.length > 120) {
+				this.profilerHistory.shift();
+			}
+		}
+		const canvas = this.profilerCanvas;
+		const win = getWindow(canvas);
+		const dpr = win.devicePixelRatio || 1;
+		const cssW = Math.max(120, canvas.clientWidth || 240);
+		const cssH = 64;
+		const pixelW = Math.max(1, Math.floor(cssW * dpr));
+		const pixelH = Math.max(1, Math.floor(cssH * dpr));
+		if (canvas.width !== pixelW || canvas.height !== pixelH) {
+			canvas.width = pixelW;
+			canvas.height = pixelH;
+		}
+		const ctx = canvas.getContext('2d');
+		if (!ctx) {
+			return;
+		}
+		ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+		ctx.fillStyle = '#0f172a';
+		ctx.fillRect(0, 0, cssW, cssH);
+		let maxMs = 20;
+		for (const sample of this.profilerHistory) {
+			if (sample > maxMs) {
+				maxMs = sample;
+			}
+		}
+		const yOf = (ms: number): number => cssH - 4 - (Math.max(0, ms) / maxMs) * (cssH - 8);
+		ctx.strokeStyle = '#334155';
+		ctx.lineWidth = 1;
+		ctx.beginPath();
+		ctx.moveTo(0, yOf(16.67));
+		ctx.lineTo(cssW, yOf(16.67));
+		ctx.stroke();
+		if (this.profilerHistory.length >= 2) {
+			ctx.strokeStyle = '#38bdf8';
+			ctx.lineWidth = 1.5;
+			ctx.beginPath();
+			const step = cssW / Math.max(1, this.profilerHistory.length - 1);
+			for (let i = 0; i < this.profilerHistory.length; i++) {
+				const x = i * step;
+				const y = yOf(this.profilerHistory[i]);
+				if (i === 0) {
+					ctx.moveTo(x, y);
+				} else {
+					ctx.lineTo(x, y);
+				}
+			}
+			ctx.stroke();
+		}
+		const lastMs = this.profilerHistory.length ? this.profilerHistory[this.profilerHistory.length - 1] : 0;
+		let topPass: StudioProfilerPass | undefined;
+		for (const pass of profiler.passes ?? []) {
+			if (!topPass || (pass.cpuMs ?? 0) > (topPass.cpuMs ?? 0)) {
+				topPass = pass;
+			}
+		}
+		const archetypeCount = (profiler.archetypes ?? []).length;
+		ctx.fillStyle = '#93c5fd';
+		ctx.font = '10px ui-monospace, monospace';
+		const passText = topPass?.name ? ` · ${topPass.name} ${(topPass.cpuMs ?? 0).toFixed(2)}ms` : '';
+		ctx.fillText(`${lastMs.toFixed(2)} ms · ${profiler.executedPasses ?? 0} passes · ${archetypeCount} archetypes${passText}`, 6, 12);
 	}
 
 	private renderEntities(entities: StudioEntity[]): void {
