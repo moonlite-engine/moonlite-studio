@@ -19,6 +19,7 @@
     "preinstall": "node build/npm/preinstall.ts",
     "postinstall": "node build/npm/postinstall.ts",
     "compile": "npm run gulp compile",
+    "postcompile": "node scripts/moonlite-copy-wasm.mjs",
     "compile-check-ts-native": "tsgo --project ./src/tsconfig.json --noEmit --skipLibCheck",
     "watch": "npm-run-all2 -lp watch-client watch-extensions",
     "watchd": "deemon npm run watch",
